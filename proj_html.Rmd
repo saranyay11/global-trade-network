@@ -1,0 +1,632 @@
+---
+title: "A Network Analysis of Global Trade Flows, 2017–2024"
+author: "Saranya Yanamandra, University of Washington"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    theme: cosmo
+    highlight: tango
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+  
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 4.5)
+```
+
+# Project Summary
+
+Global supply chains depend on trade relationships between countries. When one 
+major country is hit by a shock, such as geopolitical conflict, a pandemic, or 
+a port closure, the effects spread throughout the supply chain network. For 
+example, the COVID-19 pandemic in 2020 caused factory shutdowns, shipping 
+backlogs, and shortages that delayed new car production for months.
+
+In this project, the world trade is treated as a network. Countries are the nodes, and
+trade flows between them are directed, weighted ties. Using the CEPII BACI data,
+I build a network for each year from 2017 to 2024 to answer four questions:
+  
+  1. **Who are the key players?** 
+  2. **What are the strongest and weakest links?** 
+  3. **How did the pandemic affect trade flows?** How did the network change from before the pandemic (2019) to 2020 and after?
+  4. **How vulnerable is the network?** What happens if a major country is removed?
+  
+Through this project, i practiced building graphs with large datasets with igraph and gganimate.
+
+# Setup and Data
+## Packages
+
+```{r packages}
+library(data.table)   
+library(dplyr)      
+library(tidyr)       
+library(igraph)       
+library(ggraph)      
+library(ggplot2)     
+library(gganimate)  
+library(scales)      
+library(knitr)        
+```
+
+
+
+## About the Data
+
+**Source:** CEPII BACI, International Trade Database at the Product Level (version 202601, released January 2026)
+**Link:** http://www.cepii.fr/CEPII/en/bdd_modele/bdd_modele_item.asp?id=37
+
+**Who collected it and how:** BACI is built by CEPII. Every year, countries report their imports and exports to the United Nations. Each trade flow is reported twice (by the exporter and by the importer), and the two reports often don't match, so CEPII compresses them into one value.
+
+**Nodes and ties:**
+
+- **Nodes:** countries and territories
+- **Ties:** directed, from exporter to importer, weighted by the total value of all products traded that year (in billions of USD)
+- **Time:** one network per year, 2017–2024
+
+Each yearly CSV file has millions of rows, one per product per country pair. To build a country-level trade network, I added up the total trade between each pair of countries and saved it as "country_pairs.rds".
+```{r load-data}
+baci_data <- "BACI_DATA"
+summ <- "country_pairs.rds"
+years <- 2017:2024
+
+if (!file.exists(summ)) {
+  files <- file.path(baci_data, paste0("BACI_HS92_Y", years, "_V202601.csv"))
+ 
+  read_year <- function(f) {
+    d <- fread(f, select = c("t", "i", "j", "v"))
+    d[, .(value = sum(v, na.rm = TRUE) / 1e6), by = .(year = t, i, j)]   
+  }
+  pairs <- rbindlist(lapply(files, read_year))
+  saveRDS(pairs, summ)
+} else {
+  pairs <- readRDS(summ)
+}
+
+cc <- fread(file.path(baci_data, "country_codes_V202601.csv"), encoding = "UTF-8")
+countries <- data.frame(code = cc$country_code, country = cc$country_name, iso3 = cc$country_iso3)
+
+
+short_names <- c("Other Asia, nes" = "Taiwan", "China, Hong Kong SAR" = "Hong Kong",
+                 "Rep. of Korea" = "South Korea", "Russian Federation" = "Russia",
+                 "United Arab Emirates" = "UAE", "Viet Nam" = "Vietnam", "Türkiye" = "Turkey","TÃ¼rkiye" = "Turkey")
+countries$country <- ifelse(countries$country %in% names(short_names),
+                            short_names[countries$country], countries$country)
+
+
+trade <- pairs %>%
+  left_join(countries, by = c("i" = "code")) %>% rename(exporter = country, exp_iso3 = iso3) %>%
+  left_join(countries, by = c("j" = "code")) %>% rename(importer = country, imp_iso3 = iso3) %>%
+  filter(!is.na(exporter), !is.na(importer), value > 0) %>%
+  select(year, exporter, importer, exp_iso3, imp_iso3, value)
+
+head(trade)
+
+```
+
+
+# Building the networks
+
+I will be building two networks
+
+- **Full network:** all the trade flows between countries. Totals, density, and dependency
+
+- **Top hubs:** each country's top export countries. Showing the main partners of each country shows us the relationship and the most ties in the economy.
+
+```{r build graphs}
+top_ex <- 3 #three top export countries
+
+full_net <- function(yr) {
+  e <- trade %>% filter(year == yr) %>% transmute(from = exporter,to = importer,weight = value)
+  g<- graph_from_data_frame(e,directed = TRUE)
+  V(g)$exports <- strength(g, mode = "out")
+  V(g)$imports <- strength(g, mode = "in")  
+  V(g)$total   <- V(g)$exports + V(g)$imports
+  g
+}
+
+top_net <- function(yr, k = top_ex) {
+  e <- trade %>% filter(year == yr) %>%
+    group_by(exporter) %>% slice_max(value, n = k, with_ties = FALSE) %>% ungroup() %>%
+    transmute(from = exporter, to = importer, weight = value)
+  graph_from_data_frame(e, directed = TRUE)
+}
+
+to_undirected <- function(g) {
+  if (exists("as_undirected", asNamespace("igraph"))) {
+    igraph::as_undirected(g, mode = "collapse", edge.attr.comb = list(weight = "sum"))
+  } else {
+    igraph::as.undirected(g, mode = "collapse", edge.attr.comb = list(weight = "sum"))
+  }
+}
+
+full     <- setNames(lapply(years, full_net), years)
+top_hubs <- setNames(lapply(years, top_net), years)
+
+
+key_years  <- c(2017, 2019, 2020, 2024)
+key_labels <- c("2017" = "Before trade war", "2019" = "Before pandemic",
+                "2020" = "Pandemic", "2024" = "Most recent")
+
+full[["2024"]]
+
+
+```
+# Network Overview
+
+This table describes the size and shape of the full network each year:
+
+- **Countries and Ties:** the number of nodes and edges.
+- **Density:** the share of all possible exporter-to-importer ties that actually exist. A value of 1 would mean every country sells to every other country.
+- **Reciprocity:** the share of ties that go both ways.
+- **World trade:** the total value of all trade, in trillions USD.
+- **Top-10 share:** the share of world exports that comes from the 10 biggest exporters( measure of how concentrated trade is)
+
+```{r overview}
+overview <- data.frame()
+
+for(y in years){
+  g <- full[[as.character(y)]]
+  ex <- sort(V(g)$exports,decreasing = TRUE)
+  
+  row <- data.frame(
+    Year = y,
+    Countries = vcount(g),
+    Ties = ecount(g),
+    Density = round(edge_density(g),3),
+    Reciprocity = round(reciprocity(g),3),
+    World_trade_T = round(sum(E(g)$weight) / 1000, 2), 
+    Top10_share   = percent(sum(ex[1:10]) / sum(ex), 0.1)
+  )
+  overview <- rbind(overview, row)
+}
+kable(overview,align = "c", caption = "Size and shape of the world trade network by year")
+```
+Trade is also highly concentrated: in every year, the 10 largest exporters account for about half of all world exports (48.7% to 51.8%), even though there are 226 countries in the network.
+
+
+# Network Plots
+
+## Plot 1: Top Trade Partners Network (2024)
+
+This plot shows the top 50 trade countries in 2024. Each line connects a country to one of its top 3 export partners, and the size of each dot shows the country's total trade (exports + imports). The 15 largest traders are labeled. 
+
+```{r plot-top-hubs, fig.width = 10, fig.height = 10}
+g <- top_hubs[["2024"]]
+
+
+V(g)$total <- V(full[["2024"]])$total[match(V(g)$name, V(full[["2024"]])$name)]
+
+#top 50 for readability
+top50 <- V(g)$name[order(V(g)$total, decreasing = TRUE)][1:50]
+g <- induced_subgraph(g, top50)
+
+# label 15 top
+top15 <- V(g)$name[order(V(g)$total, decreasing = TRUE)][1:15]
+V(g)$label <- ifelse(V(g)$name %in% top15, V(g)$name, "")
+
+set.seed(200)
+ggraph(g, layout = "fr") +
+  geom_edge_link(alpha = 0.2) +
+  geom_node_point(aes(size = total), colour = "lightgreen", alpha = 0.8) +
+  geom_node_text(aes(label = label), repel = TRUE, size = 3.5) +
+  scale_size(range = c(1, 15)) +
+  labs(title = "Top trade partners network, 2024 (50 largest traders)",
+       subtitle = "Lines = each country's top 3 export partners | dot size = total trade",
+       size = "Total trade (billions)") + theme_void()
+  
+```
+
+The network forms three clear clusters. At the top is the Europe cluster centered on Germany, with France, the Netherlands, Italy, Spain, and the United Kingdom close. At the bottom is an Asia cluster centered on China, with Japan, South Korea, Taiwan, Vietnam, and India near it. In the middle sits the United States, with Mexico and Canada right next to it. The USA and China are the two biggest dots.
+
+
+## Plot 2: Top 20 Traders, 2019 vs. 2024
+
+These two plots show the top 20 trading countries. the arrow points from exporter to importer, and thicker the arrow more the trade.
+```{r plot-top20-setup}
+
+g24   <- full[["2024"]]
+top20 <- V(g24)$name[order(V(g24)$total, decreasing = TRUE)][1:20]
+
+
+plot_top20 <- function(yr) {
+  g <- induced_subgraph(full[[as.character(yr)]], top20)   
+  g <- delete_edges(g, which(rank(-E(g)$weight) > 40))     
+
+  angle <- 2 * pi * match(V(g)$name, top20) / 20           
+
+  ggraph(g, layout = "manual", x = cos(angle), y = sin(angle)) +
+    geom_edge_link(aes(width = weight), alpha = 0.5, colour = "blue",
+                   arrow = arrow(length = unit(2, "mm")), end_cap = circle(3, "mm")) +
+    geom_node_point(aes(size = exports), colour = "red") +
+    geom_node_text(aes(label = name), repel = TRUE, size = 3) +
+    scale_edge_width(range = c(0.2, 3), guide = "none") +
+    scale_size(range = c(2, 10)) +
+    coord_equal() +
+    labs(title = paste("Biggest trade flows among the top 20 traders,", yr),
+         size = "Exports (billions)") + theme_void()
+    
+}
+```
+
+```{r plot-top20-2019, fig.width = 8, fig.height = 7}
+plot_top20(2019)
+```
+
+```{r plot-top20-2024, fig.width = 8, fig.height = 7}
+plot_top20(2024)
+```
+
+In 2019 and 2024, almost all of the 40 biggest trade flows among the top 20 traders start or end at the USA or China, so these two are the core of the world trade flows. The thickest arrows(trade volume) are the same for both years, Mexico-USA, Canada-USA,China-USA.
+
+## Plot 3: Animated Trade Flows, 2017–2024
+
+This animation uses the same 20 countries and shows through each year from 2017 to 2024, so it shows the biggest trade flows grow and shrink over time.
+
+```{r animation, fig.width = 8, fig.height = 7}
+
+pos <- data.frame(country = top20,
+                  x = cos(2 * pi * (1:20) / 20),
+                  y = sin(2 * pi * (1:20) / 20))
+
+
+links <- trade %>%
+  filter(exporter %in% top20, importer %in% top20) %>%
+  group_by(year) %>%
+  slice_max(value, n = 40, with_ties = FALSE) %>%
+  ungroup() %>%
+  left_join(pos, by = c("exporter" = "country")) %>%
+  left_join(pos %>% rename(xend = x, yend = y), by = c("importer" = "country"))
+
+anim <- ggplot() +
+  geom_segment(data = links, aes(x = x, y = y, xend = xend, yend = yend, linewidth = value),
+               colour = "lightblue", alpha = 0.5) +
+  geom_point(data = pos, aes(x, y), size = 4, colour = "red") +
+  geom_text(data = pos, aes(x * 1.15, y * 1.15, label = country), size = 3) +
+  scale_linewidth(range = c(0.2, 3), name = "Trade (billions)") +
+  coord_equal(xlim = c(-1.4, 1.4), ylim = c(-1.3, 1.3)) +
+  labs(title = "Biggest trade flows among the top 20 traders: {closest_state}") +
+  theme_void() +
+  transition_states(year)
+
+animate(anim, nframes = 70, fps = 3)
+```
+
+As the years play by, the overall structure stays stable. The USA and China remain the center of the network throughout. The most visible changes are the China–USA flow shrinking after 2018, all flows thinning slightly in 2020, then thickening again in 2021–2022 as trade rebounded.
+
+# Analysis
+
+## 1. Key Players: Hubs and Bridges
+
+Countries are ranked in two ways:
+
+- **Total trade:** who trades the most.
+
+- **Betweenness:** how often a country sits on the shortest path between two other countries in the top hubs network. 
+
+```{r key-players}
+g  <- full[["2024"]]       
+gh <- top_hubs[["2024"]]   
+
+
+bt <- betweenness(to_undirected(gh), weights = NA, normalized = TRUE)
+
+
+players <- data.frame(country = V(g)$name,
+                      exports = round(V(g)$exports),
+                      imports = round(V(g)$imports),
+                      total   = round(V(g)$total))
+
+players$betweenness <- round(bt[players$country], 3)
+players$betweenness[is.na(players$betweenness)] <- 0   
+
+# top 10 hubs (biggest total trade)
+players %>% arrange(desc(total)) %>% head(10) %>%
+  kable(align = "c", caption = "Top 10 countries by total trade, 2024 (billions of USD)", row.names = FALSE)
+
+
+players %>% arrange(desc(betweenness)) %>% head(10) %>%
+  kable(align = "c", caption = "Top 10 bridges (betweenness), 2024", row.names = FALSE)
+```
+
+The chart below shows how the top 6 exporters' share of world exports changed over time.
+
+```{r export-share}
+
+top6 <- players %>% arrange(desc(exports)) %>% head(6) %>% pull(country)
+
+
+share <- trade %>%
+  group_by(year, exporter) %>%
+  summarise(exports = sum(value), .groups = "drop") %>%
+  group_by(year) %>%
+  mutate(share = exports / sum(exports)) %>%
+  ungroup() %>%
+  filter(exporter %in% top6)
+
+ggplot(share, aes(x = year, y = share, colour = exporter)) +
+  geom_vline(xintercept = 2020, linetype = "dashed", colour = "grey50") +
+  geom_line(linewidth = 1.2) +
+  geom_point() +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Share of world exports, top 6 exporters",
+       subtitle = "Dashed line = 2020 pandemic",
+       x = NULL, y = NULL, colour = NULL) +
+  theme_minimal()
+```
+
+China is the biggest exporter in 2024, followed by the US,and Germany. China exports much more than it imports while USA is the biggest importer.But the US is the biggest bridge(betweeness 0.412). India has low exports but is still the 4th as a bridge.
+
+## 2. Strongest and Weakest Links
+
+The strongest links are the largest export-to-import trade flows in 2024.
+
+```{r strongest}
+
+trade %>%
+  filter(year == 2024) %>%
+  arrange(desc(value)) %>%
+  head(10) %>%
+  transmute(Exporter = exporter, Importer = importer, Value_billions = round(value, 1)) %>%
+  kable(align = "c", caption = "10 strongest trade links, 2024 (billions of USD)")
+```
+
+
+The strongest link is Mexico-USA,bigger than China-USA. Five of the top 10 links are between the USA, Mexico, and Canada. China shows up four times in the top 10 as an exporter.
+
+
+```{r weakest}
+
+y2019 <- trade %>% filter(year == 2019) %>% select(exporter, importer, v2019 = value)
+y2020 <- trade %>% filter(year == 2020) %>% select(exporter, importer, v2020 = value)
+
+change <- y2019 %>%
+  left_join(y2020, by = c("exporter", "importer")) %>%
+  mutate(v2020 = ifelse(is.na(v2020), 0, v2020),        
+         pct_change = (v2020 - v2019) / v2019) %>%      
+  filter(v2019 > 5)                                      
+
+
+change %>%
+  arrange(pct_change) %>%
+  head(10) %>%
+  transmute(Exporter = exporter, Importer = importer,
+            `2019 (billions)` = round(v2019, 1),
+            `2020 (billions)` = round(v2020, 1),
+            Change = percent(pct_change, 0.1)) %>%
+  kable(align = "c", caption = "Most fragile links: biggest drops from 2019 to 2020")
+```
+
+## 3. How the Pandemic and Trade War Changed Trade
+
+```{r world-trade}
+
+world <- trade %>%
+  group_by(year) %>%
+  summarise(total = sum(value) / 1000)
+
+ggplot(world, aes(x = year, y = total)) +
+  geom_line(linewidth = 1.2, colour = "steelblue") +
+  geom_point(size = 2) +
+  geom_vline(xintercept = 2020, linetype = "dashed", colour = "grey50") +
+  labs(title = "Total world trade, 2017–2024",
+       subtitle = "Dashed line = 2020 pandemic",
+       x = NULL, y = "Trillions of USD") +
+  theme_minimal()
+```
+
+World trade dropped about 7.5% in 2020, then bounced back to a peak of $24.2 trillion in 2022(might be because of inflation).
+
+```{r us-china}
+
+us_china <- trade %>%
+  filter((exp_iso3 == "CHN" & imp_iso3 == "USA") |
+         (exp_iso3 == "USA" & imp_iso3 == "CHN")) %>%
+  mutate(direction = paste(exporter, "->", importer))
+
+ggplot(us_china, aes(x = year, y = value, colour = direction)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 2) +
+  geom_vline(xintercept = c(2018, 2020), linetype = "dashed", colour = "grey50") +
+  labs(title = "The U.S.–China trade link",
+       subtitle = "Dashed lines = 2018 tariffs begin, 2020 pandemic",
+       x = NULL, y = "Billions of USD", colour = NULL) +
+  theme_minimal()
+```
+
+China's exports to the US fell in 2019 (after the tariffs began) and then rose up to over $550B in 2022 and then dropped again in 2024. The US exports to China also dropped in 2019 and then went back up slightly from 2020. China is still significantly more to USA than it buys.
+
+## 4. Dependency: Who Relies on Whom?
+
+A country that gets more than 25% of its imports from a single supplier depends heavily on that supplier. If that supplier is disrupted, the country is hit hard. 
+
+
+```{r dependency}
+
+dependency <- function(yr) {
+  trade %>%
+    filter(year == yr) %>%
+    group_by(importer) %>%
+    mutate(share = value / sum(value)) %>%   
+    ungroup() %>%
+    filter(share > 0.25) %>%                 # big dependencies (over 25%)
+    count(exporter, name = "dependent_countries") %>%
+    mutate(year = yr)
+}
+
+deps <- bind_rows(dependency(2017), dependency(2024))
+
+
+deps %>%
+  filter(year == 2024) %>%
+  arrange(desc(dependent_countries)) %>%
+  head(10) %>%
+  kable(align = "c", caption = "Countries others depend on most, 2024 (number of countries getting over 25% of imports from them)")
+
+
+deps %>%
+  filter(exporter %in% c("China", "USA")) %>%
+  arrange(exporter, year) %>%
+  kable(align = "c", caption = "Dependency on China and the USA, 2017 vs 2024")
+```
+
+In 2024, 55 countries get more than 25% of their imports from China. The US has 30 countries depended on it. So even after the trade war and pandemic, the world became more dependent on China, not less. This means a disruption in China would affect a lot more countries now.
+
+## 5. Trade Communities
+
+```{r communities}
+comm_table <- data.frame()   # start with an empty table
+
+for (y in key_years) {
+  set.seed(42)
+  gh <- to_undirected(top_hubs[[as.character(y)]])   
+  cl <- cluster_louvain(gh)                          
+
+  row <- data.frame(Year        = y,
+                    Period      = key_labels[as.character(y)],
+                    Communities = length(unique(membership(cl))),   
+                    Modularity  = round(modularity(cl), 3))         
+  comm_table <- rbind(comm_table, row)
+}
+
+kable(comm_table, align = "c", caption = "Trade communities in the top hubs network", row.names = FALSE)
+```
+Community detection (the Louvain method) finds groups of countries that trade more with each other than with the rest of the world. 
+
+**Modularity** measures how strong these groups are: values near 0 mean trade is mixed globally, and values above about 0.3 mean clear groups.
+
+```{r community-members}
+
+set.seed(42)
+gh <- to_undirected(top_hubs[["2024"]])
+cl <- cluster_louvain(gh)
+
+members <- data.frame(country   = V(gh)$name,
+                      community = membership(cl))
+members$total <- V(full[["2024"]])$total[match(members$country, V(full[["2024"]])$name)]
+
+members %>%
+  group_by(community) %>%
+  arrange(desc(total)) %>%
+  summarise(size = n(),
+            biggest_members = paste(head(country, 5), collapse = ", ")) %>%
+  arrange(desc(size)) %>%
+  kable(align = "c", caption = "Trade communities in 2024 and their biggest members", row.names = FALSE)
+```
+
+### Trade Communities as Super Nodes (2024)
+
+The top hubs network has too many countries to see the communities clearly. Here, each community is collapsed into one "super node." The left plot shows every country colored by its community. The right plot shows each community as one circle: bigger circles have more countries, and thicker lines mean more trade between two communities. Each community is named after its biggest trader.
+
+```{r super-nodes, fig.width = 12, fig.height = 6}
+
+g <- to_undirected(top_hubs[["2024"]])
+V(g)$total <- V(full[["2024"]])$total[match(V(g)$name, V(full[["2024"]])$name)]
+
+
+set.seed(42)
+comm <- cluster_louvain(g)
+mem  <- as.integer(membership(comm))   
+k    <- max(mem)                      
+
+
+leader <- sapply(1:k, function(c) {
+  in_c <- which(mem == c)
+  V(g)$name[in_c][which.max(V(g)$total[in_c])]
+})
+
+
+ends  <- as_edgelist(g, names = FALSE)
+edges <- data.frame(from = pmin(mem[ends[, 1]], mem[ends[, 2]]),
+                    to   = pmax(mem[ends[, 1]], mem[ends[, 2]]),
+                    w    = E(g)$weight)
+
+agg     <- aggregate(w ~ from + to, data = edges, FUN = sum)
+between <- agg[agg$from != agg$to, ]
+
+nodes <- data.frame(name = 1:k,
+                    size = as.vector(table(factor(mem, levels = 1:k))))
+super <- graph_from_data_frame(between, directed = FALSE, vertices = nodes)
+
+
+rescale <- function(x, to) to[1] + (to[2] - to[1]) * (x - min(x)) / max(diff(range(x)), 1e-9)
+pal <- hcl.colors(k, "Set 3")
+
+set.seed(411)
+par(mfrow = c(1, 2), mar = c(1, 1, 2, 1))
+
+plot(g,
+     layout       = layout_with_fr(g),
+     vertex.color = pal[mem],
+     vertex.size  = 4,
+     vertex.label = NA,
+     edge.color   = adjustcolor("grey40", 0.3),
+     main         = "Top hubs network, 2024 (color = community)")
+
+plot(super,
+     layout             = layout_with_fr(super, weights = E(super)$w),
+     vertex.color       = pal,
+     vertex.size        = rescale(sqrt(V(super)$size), c(15, 40)),
+     vertex.label       = paste0(leader, " group\n(", V(super)$size, " countries)"),
+     vertex.label.color = "black",
+     vertex.label.cex   = 0.8,
+     edge.width         = rescale(E(super)$w, c(1, 12)),
+     edge.color         = adjustcolor("grey30", 0.5),
+     edge.label         = round(E(super)$w),
+     edge.label.cex     = 0.7,
+     main               = "Trade communities as super nodes")
+```
+
+The biggest link between the nodes is China-USA, triple the Germany-USA link. The super node structure makes it easier to see comparetively to the crowded plot.
+
+## 6. Disruption Test: What If a Major Country Is Removed?
+
+```{r disruption}
+g <- to_undirected(top_hubs[["2024"]])
+g <- delete_edge_attr(g, "weight")   
+
+base <- global_efficiency(g)         
+
+
+drop_after_removing <- function(country) {
+  1 - global_efficiency(delete_vertices(g, country)) / base
+}
+
+
+top5 <- players %>% arrange(desc(total)) %>% head(5) %>% pull(country)
+results <- data.frame(country = top5,
+                      efficiency_drop = sapply(top5, drop_after_removing))
+
+
+set.seed(1)
+random_drop <- mean(sapply(sample(V(g)$name, 100, replace = TRUE), drop_after_removing))
+results <- rbind(results, data.frame(country = "Random country (average)",
+                                     efficiency_drop = random_drop))
+
+results %>%
+  mutate(efficiency_drop = percent(efficiency_drop, 0.1)) %>%
+  kable(align = "c", caption = "Drop in network efficiency after removing one country (2024)", row.names = FALSE)
+```
+
+```{r disruption-plot}
+ggplot(results, aes(x = efficiency_drop, y = reorder(country, efficiency_drop))) +
+  geom_col(fill = "tomato") +
+  scale_x_continuous(labels = percent) +
+  labs(title = "How much does the network suffer if one country drops out?",
+       x = "Drop in global efficiency", y = NULL) +
+  theme_minimal()
+```
+
+Removing the USA lowers network efficiency the most (9.9%), followed by China (6.5%) and Germany (2.0%).
+
+# Conclusion
+
+This project shows that world trade is a very connected network, but it really depends on a few big hubs. About two-thirds of all country pairs trade with each other, yet the top 10 exporters make up half of all world exports. The USA and China are the two main hubs. China is the biggest supplier, while the USA is the biggest bridge, connecting the Americas, Europe, and Asia. 
+
+The trade war and pandemic changed some trade routes but not the overall structure. China's exports to the USA dropped after the tariffs, and by 2024 Mexico became the USA's biggest supplier. But the dependency on China actually increased,the number of countries getting over 25% of their imports from China went from 16 in 2017 to 55 in 2024. Trade also grouped into three big regional blocs led by China, Germany, and the USA. During the pandemic, oil trade links were the most fragile. 
+
+**Limitations:** The values are in USD, so inflation affects them.The data only shows the trade between countries not the shipping ports and routes.
+
+**Future work:** I would like to see how shipping routes and ports affect the network, would it differ?
+
